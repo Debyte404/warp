@@ -2005,6 +2005,7 @@ def _generate_auxiliary_kernels(
     fused_mapped_atomic: bool,
     device,
     kernel_options: dict[str, Any] | None = None,
+    matrix_free: bool = False,
 ) -> list[tuple[wp.Kernel, int]]:
     if test is None or not isinstance(test, LocalTestField):
         return ()
@@ -2035,6 +2036,7 @@ def _generate_auxiliary_kernels(
             dispatch_tile_size,
             kernel_options=kernel_options,
             fused_mapped_atomic=fused_mapped_atomic,
+            matrix_free=matrix_free,
         )
 
     return ((dispatch_kernel, dispatch_tile_size),)
@@ -2113,6 +2115,139 @@ def _count_integrate_bsr_rows_from_sorted_rows(
     row_counts[row] = row_end - row_beg
 
 
+def _empty_scalar_array(dtype: type, device) -> wp.array:
+    """Typed placeholder for the unused matrix-free arguments of the bilinear dispatch kernel."""
+    return wp.empty(0, dtype=type_scalar_type(dtype), device=device)
+
+
+def _make_matrix_free_operator(
+    integrand: Integrand,
+    kernel: wp.Kernel,
+    dispatch_kernel: tuple[wp.Kernel, int],
+    field_arg_values: StructInstance,
+    value_struct_values: StructInstance,
+    domain: GeometryDomain,
+    quadrature: Quadrature,
+    test: LocalTestField,
+    trial: LocalTrialField,
+    accumulate_dtype: type,
+    block_type: type,
+    qp_arg,
+    domain_elt_arg,
+    domain_elt_index_arg,
+    test_arg,
+    device,
+):
+    """Evaluate a bilinear form at quadrature points once, and return a LinearOperator applying it."""
+    from warp._src.optim.linear import LinearOperator  # noqa: PLC0415
+
+    # Quadrature-point values of the integrand, owned by the operator (same layout as dispatch assembly)
+    local_result = wp.empty(
+        shape=(
+            test.value_dof_count,
+            trial.value_dof_count,
+            quadrature.evaluation_point_count(),
+            test.TAYLOR_DOF_COUNT * trial.TAYLOR_DOF_COUNT,
+        ),
+        dtype=domain.geometry.scalar_type,
+        device=device,
+    )
+    wp.launch(
+        kernel=kernel,
+        dim=(
+            quadrature.evaluation_point_count(),
+            test.value_dof_count,
+            trial.value_dof_count,
+            trial.TAYLOR_DOF_COUNT,
+        ),
+        inputs=[
+            qp_arg,
+            quadrature.element_index_arg_value(device),
+            domain_elt_arg,
+            domain_elt_index_arg,
+            field_arg_values,
+            value_struct_values,
+            local_result,
+        ],
+        device=device,
+    )
+
+    is_zero = test.TAYLOR_DOF_COUNT * trial.TAYLOR_DOF_COUNT == 0
+    if is_zero:
+        log_warning(
+            f"Test and/or trial fields are never evaluated in integrand '{integrand.name}', result will be zero",
+            category=UserWarning,
+            stacklevel=3,
+        )
+
+    row_count = test.space_partition.node_count() * test.node_dof_count
+    col_count = trial.space_partition.node_count() * trial.node_dof_count
+    apply_kernel, tile_size = dispatch_kernel
+    dim = (
+        test.space_restriction.total_node_element_count(),
+        trial.space.topology.MAX_NODES_PER_ELEMENT,
+        tile_size,
+    )
+    # Launch arguments that do not depend on the input vectors; arrays are kept alive by the closure
+    static_inputs = [
+        qp_arg,
+        domain_elt_arg,
+        domain_elt_index_arg,
+        test_arg,
+        test.space.basis.basis_arg_value(device),
+        test.space.topology.topo_arg_value(device),
+        trial.space_partition.partition_arg_value(device),
+        trial.space.basis.basis_arg_value(device),
+        trial.space.topology.topo_arg_value(device),
+        trial.space.topology.MAX_NODES_PER_ELEMENT,
+        local_result,
+        None,
+        None,
+        None,
+        wp.empty((0, test.node_dof_count, trial.node_dof_count), dtype=type_scalar_type(block_type), device=device),
+    ]
+
+    def _as_scalar_view(a: wp.array, length: int, name: str) -> wp.array:
+        scalar_type = type_scalar_type(a.dtype)
+        if a.device != device:
+            raise ValueError(f"'{name}' must be on device {device}, got {a.device}")
+        if a.ndim != 1 or not a.is_contiguous:
+            raise ValueError(f"'{name}' must be a contiguous one-dimensional array")
+        view = a if scalar_type == a.dtype else wp.array(
+            ptr=a.ptr, shape=(a.size * type_size(a.dtype),), dtype=scalar_type, device=a.device
+        )
+        if view.shape[0] != length:
+            raise ValueError(f"'{name}' must have {length} scalar entries, got {view.shape[0]}")
+        return view
+
+    def matvec(x: wp.array, y: wp.array, z: wp.array, alpha: float, beta: float):
+        """Compute ``z = alpha * (A @ x) + beta * y``."""
+        xs = _as_scalar_view(x, col_count, "x")
+        ys = _as_scalar_view(y, row_count, "y")
+        zs = _as_scalar_view(z, row_count, "z")
+
+        if beta == 0.0:
+            zs.zero_()
+        else:
+            if zs.ptr != ys.ptr:
+                wp.copy(dest=zs, src=ys)
+            if beta != 1.0:
+                array_axpy(x=zs, y=zs, alpha=0.0, beta=beta)
+
+        if alpha == 0.0 or is_zero:
+            return
+
+        wp.launch(
+            kernel=apply_kernel,
+            dim=dim,
+            block_dim=tile_size if tile_size > 1 else None,
+            inputs=[*static_inputs, xs, zs, accumulate_dtype(alpha)],
+            device=device,
+        )
+
+    return LinearOperator(shape=(row_count, col_count), dtype=block_type, device=device, matvec=matvec)
+
+
 def _launch_integrate_kernel(
     integrand: Integrand,
     kernel: wp.Kernel,
@@ -2135,6 +2270,7 @@ def _launch_integrate_kernel(
     bsr_options: dict[str, Any] | None,
     device,
     reverse_over_forward: bool = False,
+    matrix_free: bool = False,
 ):
     # Set-up launch arguments
     domain_elt_arg = domain.element_arg_value(device=device)
@@ -2366,6 +2502,26 @@ def _launch_integrate_kernel(
         block_type = output_dtype
     else:
         block_type = cache.cached_mat_type(shape=(test.node_dof_count, trial.node_dof_count), dtype=output_dtype)
+
+    if matrix_free:
+        return _make_matrix_free_operator(
+            integrand=integrand,
+            kernel=kernel,
+            dispatch_kernel=auxiliary_kernels[0],
+            field_arg_values=field_arg_values,
+            value_struct_values=value_struct_values,
+            domain=domain,
+            quadrature=quadrature,
+            test=test,
+            trial=trial,
+            accumulate_dtype=accumulate_dtype,
+            block_type=block_type,
+            qp_arg=qp_arg,
+            domain_elt_arg=domain_elt_arg,
+            domain_elt_index_arg=domain_elt_index_arg,
+            test_arg=test_arg,
+            device=device,
+        )
 
     if nodal:
         nnz = test.space_restriction.node_count()
@@ -2614,6 +2770,9 @@ def _launch_integrate_kernel(
                     triplet_cols,
                     triplet_map._triplet_blocks if fused_mapped_atomic else None,
                     triplet_values,
+                    _empty_scalar_array(output_dtype, device),
+                    _empty_scalar_array(output_dtype, device),
+                    accumulate_dtype(0.0),
                 ],
                 device=device,
             )
@@ -2710,7 +2869,7 @@ _NODE_OPERATORS = {
 
 def _pick_assembly_strategy(assembly: str | None, operators: dict[str, set[Operator]], arguments: IntegrandArguments):
     if assembly is not None:
-        if assembly not in ("generic", "nodal", "dispatch"):
+        if assembly not in ("generic", "nodal", "dispatch", "matrix_free"):
             raise ValueError(f"Invalid assembly strategy'{assembly}'")
         return assembly
 
@@ -2759,6 +2918,7 @@ def integrate(
             - "nodal": For linear or bilinear forms, use the test function nodes as the quadrature points. Assumes Lagrange interpolation functions are used, and no differential or DG operator is evaluated on the test or trial functions.
             - "generic": Single-pass integration and shape-function evaluation. Makes no assumption about the integrand's content, but may lead to many redundant computations.
             - "dispatch": For linear or bilinear forms, first evaluate the form at quadrature points then dispatch to nodes in a second pass. More efficient for integrands that are expensive to evaluate. Incompatible with `at_node` and `node_index` operators on test or trial functions.
+            - "matrix_free": For bilinear forms only. Evaluate the form at quadrature points once, as "dispatch" does, and return a :class:`warp.optim.linear.LinearOperator` applying it without assembling a sparse matrix. The operator has the shape and block type of the matrix "dispatch" would assemble and can be used with the iterative solvers of :mod:`warp.optim.linear`. Incompatible with `output`, `add`, `bsr_options`, and `at_node` and `node_index` operators on test or trial functions.
             - `None` (default): Automatically picks a suitable assembly strategy (either "generic" or "dispatch")
         add: If True and `output` is provided, add the integration result to `output` instead of replacing its content
         bsr_options: Additional options to be passed to the sparse matrix construction algorithm.
@@ -2892,11 +3052,22 @@ def integrate(
     assembly = _pick_assembly_strategy(assembly, arguments=arguments, operators=integrand.operators)
     # print("assembly for ", integrand.name, ":", strategy)
 
+    matrix_free = assembly == "matrix_free"
+    if matrix_free:
+        if test is None or trial is None:
+            raise ValueError("assembly='matrix_free' requires a bilinear form (both test and trial fields)")
+        if output is not None or add or bsr_options is not None:
+            raise ValueError("assembly='matrix_free' returns a LinearOperator; 'output', 'add' and 'bsr_options' are not supported")
+        if differentiation is not None:
+            raise NotImplementedError("assembly='matrix_free' does not support energy differentiation yet")
+        if _NODE_OPERATORS & (integrand.operators.get(arguments.test_name, set()) | integrand.operators.get(arguments.trial_name, set())):
+            raise ValueError("assembly='matrix_free' is incompatible with `at_node` and `node_index` operators on test or trial functions")
+
     jet_layout = None
     # Jets and reverse-over-forward evaluate dispatched energies once per quadrature point
     batched_local = False
 
-    if assembly == "dispatch":
+    if assembly in ("dispatch", "matrix_free"):
         if test is not None:
             test = LocalTestField(test)
         if trial is not None:
@@ -2994,6 +3165,7 @@ def integrate(
         fused_mapped_atomic=fused_mapped_atomic,
         device=device,
         kernel_options=kernel_options,
+        matrix_free=matrix_free,
     )
 
     return _launch_integrate_kernel(
@@ -3018,6 +3190,7 @@ def integrate(
         bsr_options=bsr_options,
         device=device,
         reverse_over_forward=differentiation == "reverse_over_forward",
+        matrix_free=matrix_free,
     )
 
 

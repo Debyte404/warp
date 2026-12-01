@@ -109,6 +109,17 @@ def unused_bilinear_form(s: Sample, u: Field, v: Field):
     return 0.0
 
 
+@integrand
+def matrix_free_diffusion_form(s: Sample, domain: Domain, u: Field, v: Field, nu: float):
+    x = domain(s)
+    return (nu + x[0]) * wp.dot(grad(u, s), grad(v, s)) + u(s) * v(s)
+
+
+@integrand
+def matrix_free_vector_form(s: Sample, u: Field, v: Field):
+    return wp.ddot(D(u, s), D(v, s)) + div(u, s) * div(v, s) + wp.dot(u(s), v(s))
+
+
 # -- Test functions --
 
 
@@ -1317,6 +1328,112 @@ def test_restriction_rebuild(test, device):
 
 # -- Device setup and test registration --
 
+def _matrix_free_vector(values: np.ndarray, block_dim: int, device) -> wp.array:
+    if block_dim == 1:
+        return wp.array(values, dtype=float, device=device)
+    return wp.array(values.reshape(-1, block_dim), dtype=wp.types.vector(length=block_dim, dtype=float), device=device)
+
+
+def test_matrix_free_assembly(test, device):
+    from warp.optim.linear import LinearOperator, cg  # noqa: PLC0415
+
+    with wp.ScopedDevice(device):
+        rng = np.random.default_rng(42)
+
+        geo3 = fem.Grid3D(res=wp.vec3i(3, 2, 2))
+        scalar_q2 = fem.make_polynomial_space(geo3, degree=2)
+        geo2 = fem.Grid2D(res=wp.vec2i(4, 3))
+        vector_q2 = fem.make_polynomial_space(geo2, degree=2, dtype=wp.vec2)
+        scalar_q1 = fem.make_polynomial_space(geo2, degree=1)
+        scalar_p2 = fem.make_polynomial_space(geo2, degree=2)
+
+        cases = (
+            # (integrand, fields, values, symmetric positive definite)
+            (
+                matrix_free_diffusion_form,
+                {"u": fem.make_trial(scalar_q2), "v": fem.make_test(scalar_q2)},
+                {"nu": 0.5},
+                True,
+            ),
+            (
+                matrix_free_vector_form,
+                {"u": fem.make_trial(vector_q2), "v": fem.make_test(vector_q2)},
+                {},
+                True,
+            ),
+            # rectangular operator, mixed test and trial spaces
+            (
+                matrix_free_diffusion_form,
+                {"u": fem.make_trial(scalar_p2), "v": fem.make_test(scalar_q1)},
+                {"nu": 1.0},
+                False,
+            ),
+        )
+
+        for form, fields, values, spd in cases:
+            matrix = fem.integrate(form, fields=fields, values=values, assembly="dispatch", output_dtype=float)
+            operator = fem.integrate(form, fields=fields, values=values, assembly="matrix_free", output_dtype=float)
+            test.assertIsInstance(operator, LinearOperator)
+            test.assertEqual(operator.shape, matrix.shape)
+            # BsrMatrix block types are cached per shape, so compare structurally rather than by identity
+            test.assertTrue(wp.types.types_equal(operator.dtype, matrix.dtype))
+
+            row_dim, col_dim = matrix.block_shape
+            x_np = rng.standard_normal(matrix.shape[1])
+            y_np = rng.standard_normal(matrix.shape[0])
+            x = _matrix_free_vector(x_np, col_dim, device)
+            y = _matrix_free_vector(y_np, row_dim, device)
+            expected = (matrix @ x).numpy().reshape(-1)
+
+            # z = alpha * A x + beta * y, z distinct from y
+            z = _matrix_free_vector(np.full(matrix.shape[0], np.nan), row_dim, device)
+            operator.matvec(x, y, z, 2.0, -0.5)
+            assert_np_equal(z.numpy().reshape(-1), 2.0 * expected - 0.5 * y_np, tol=1.0e-4)
+
+            # beta = 0 overwrites the output, including non-finite values
+            z = _matrix_free_vector(np.full(matrix.shape[0], np.nan), row_dim, device)
+            operator.matvec(x, y, z, 1.0, 0.0)
+            assert_np_equal(z.numpy().reshape(-1), expected, tol=1.0e-4)
+
+            # z aliasing y
+            y_alias = _matrix_free_vector(y_np, row_dim, device)
+            operator.matvec(x, y_alias, y_alias, 1.0, 1.0)
+            assert_np_equal(y_alias.numpy().reshape(-1), expected + y_np, tol=1.0e-4)
+
+            if device.is_cuda:
+                z = _matrix_free_vector(np.zeros(matrix.shape[0]), row_dim, device)
+                with wp.ScopedCapture(force_module_load=False) as capture:
+                    operator.matvec(x, y, z, 1.0, 0.0)
+                wp.capture_launch(capture.graph)
+                assert_np_equal(z.numpy().reshape(-1), expected, tol=1.0e-4)
+
+            if spd:
+                b = y
+                x_ref = _matrix_free_vector(np.zeros(matrix.shape[1]), col_dim, device)
+                x_mf = _matrix_free_vector(np.zeros(matrix.shape[1]), col_dim, device)
+                cg(matrix, b, x_ref, tol=1.0e-6, maxiter=1000)
+                cg(operator, b, x_mf, tol=1.0e-6, maxiter=1000)
+                assert_np_equal(x_mf.numpy().reshape(-1), x_ref.numpy().reshape(-1), tol=1.0e-3)
+
+        # invalid uses
+        fields = {"u": fem.make_trial(scalar_q1), "v": fem.make_test(scalar_q1)}
+        with test.assertRaisesRegex(ValueError, "requires a bilinear form"):
+            fem.integrate(linear_form, fields={"u": fem.make_test(scalar_q1)}, assembly="matrix_free")
+        with test.assertRaisesRegex(ValueError, "returns a LinearOperator"):
+            fem.integrate(
+                matrix_free_diffusion_form,
+                fields=fields,
+                values={"nu": 1.0},
+                assembly="matrix_free",
+                bsr_options={"construction": "triplets"},
+            )
+        operator = fem.integrate(matrix_free_diffusion_form, fields=fields, values={"nu": 1.0}, assembly="matrix_free")
+        x = wp.zeros(operator.shape[1] + 1, dtype=float)
+        y = wp.zeros(operator.shape[0], dtype=float)
+        with test.assertRaisesRegex(ValueError, "'x' must have"):
+            operator.matvec(x, y, y, 1.0, 0.0)
+
+
 devices = get_test_devices()
 cuda_devices = get_selected_cuda_test_devices()
 devices_with_graph_capture_allocation = get_test_devices_with_graph_capture_allocation()
@@ -1488,6 +1605,7 @@ add_function_test(
 )
 add_function_test(TestFemIntegrate, "test_padded_sparse_assembly", test_padded_sparse_assembly, devices=cuda_devices)
 add_function_test(TestFemIntegrate, "test_mapped_sparse_assembly", test_mapped_sparse_assembly, devices=devices)
+add_function_test(TestFemIntegrate, "test_matrix_free_assembly", test_matrix_free_assembly, devices=devices)
 add_function_test(
     TestFemIntegrate,
     "test_deterministic_mapped_sparse_assembly",

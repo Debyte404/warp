@@ -930,7 +930,13 @@ def make_bilinear_dispatch_kernel(
     tile_size: int = 1,
     kernel_options: dict[str, Any] | None = None,
     fused_mapped_atomic: bool = False,
+    matrix_free: bool = False,
 ):
+    """Make the kernel dispatching quadrature-point values of a bilinear form to node blocks.
+
+    With ``matrix_free``, each block is applied to ``mf_x`` and accumulated as ``mf_alpha * block @ x``
+    into ``mf_y`` (flattened scalar arrays) instead of being written as a sparse triplet.
+    """
     global_test: TestField = test.global_field
     space_restriction = global_test.space_restriction
     domain = global_test.domain
@@ -978,6 +984,7 @@ def make_bilinear_dispatch_kernel(
             cache.pod_type_key(accumulate_dtype),
             tile_size,
             fused_mapped_atomic,
+            matrix_free,
         ),
         kernel_options=kernel_options,
     )
@@ -997,6 +1004,9 @@ def make_bilinear_dispatch_kernel(
         triplet_cols: wp.array(dtype=int),
         triplet_blocks: wp.array(dtype=int),
         triplet_values: wp.array3d(dtype=Any),
+        mf_x: wp.array(dtype=Any),
+        mf_y: wp.array(dtype=Any),
+        mf_alpha: accumulate_dtype,
     ):
         test_node_offset, trial_node, lane = wp.tid()
 
@@ -1131,6 +1141,29 @@ def make_bilinear_dispatch_kernel(
                         dof_res += w_test[test_taylor_dof] * test_res
 
                     val_sum[test_node_dof, trial_node_dof] += accumulate_dtype(dof_res)
+
+        if wp.static(matrix_free):
+            # apply the block to x instead of storing it
+            if wp.static(tile_size) > 1:
+                val_sum = wp.tile_sum(wp.tile(val_sum, preserve_type=True))[0]
+            if lane == 0:
+                trial_node_index = trial.space_partition.partition_node_index(
+                    trial_partition_arg,
+                    trial.space.topology.element_node_index(domain_arg, trial_topo_arg, element_index, trial_node),
+                )
+                if test_node_index != NULL_NODE_INDEX and trial_node_index != NULL_NODE_INDEX:
+                    for test_node_dof in range(TEST_NODE_DOF_COUNT):
+                        dof_sum = accumulate_dtype(0.0)
+                        for trial_node_dof in range(TRIAL_NODE_DOF_COUNT):
+                            dof_sum += val_sum[test_node_dof, trial_node_dof] * accumulate_dtype(
+                                mf_x[trial_node_index * TRIAL_NODE_DOF_COUNT + trial_node_dof]
+                            )
+                        wp.atomic_add(
+                            mf_y,
+                            test_node_index * TEST_NODE_DOF_COUNT + test_node_dof,
+                            mf_y.dtype(mf_alpha * dof_sum),
+                        )
+            return
 
         # write block value
         block_offset = test_node_offset * max_nodes_per_element + trial_node
