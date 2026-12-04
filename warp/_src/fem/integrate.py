@@ -32,6 +32,7 @@ from warp._src.fem.field import (
 )
 from warp._src.fem.field.bound import _BATCHED_DOF_INDEX, BoundField, _JetLayout
 from warp._src.fem.field.virtual import (
+    make_bilinear_apply_kernel,
     make_bilinear_dispatch_kernel,
     make_linear_dispatch_kernel,
 )
@@ -2015,6 +2016,20 @@ def _generate_auxiliary_kernels(
     dispatch_tile_size = 32
     qp_eval_count = quadrature.evaluation_point_count()
 
+    if matrix_free:
+        # apply: trial interpolation and contraction per quadrature point, then linear dispatch to test nodes
+        if (
+            not device.is_cuda
+            or qp_eval_count * test.space_restriction.total_node_element_count()
+            < 3 * dispatch_tile_size * test.space_restriction.node_count() * test.domain.element_count()
+        ):
+            dispatch_tile_size = 1
+        apply_kernel = make_bilinear_apply_kernel(test, trial, quadrature, accumulate_dtype, kernel_options)
+        dispatch_kernel = make_linear_dispatch_kernel(
+            test, quadrature, accumulate_dtype, dispatch_tile_size, kernel_options
+        )
+        return ((apply_kernel, 1), (dispatch_kernel, dispatch_tile_size))
+
     if trial is None:
         if (
             not device.is_cuda
@@ -2036,7 +2051,6 @@ def _generate_auxiliary_kernels(
             dispatch_tile_size,
             kernel_options=kernel_options,
             fused_mapped_atomic=fused_mapped_atomic,
-            matrix_free=matrix_free,
         )
 
     return ((dispatch_kernel, dispatch_tile_size),)
@@ -2115,15 +2129,10 @@ def _count_integrate_bsr_rows_from_sorted_rows(
     row_counts[row] = row_end - row_beg
 
 
-def _empty_scalar_array(dtype: type, device) -> wp.array:
-    """Typed placeholder for the unused matrix-free arguments of the bilinear dispatch kernel."""
-    return wp.empty(0, dtype=type_scalar_type(dtype), device=device)
-
-
 def _make_matrix_free_operator(
     integrand: Integrand,
     kernel: wp.Kernel,
-    dispatch_kernel: tuple[wp.Kernel, int],
+    auxiliary_kernels: list[tuple[wp.Kernel, int]],
     field_arg_values: StructInstance,
     value_struct_values: StructInstance,
     domain: GeometryDomain,
@@ -2182,29 +2191,35 @@ def _make_matrix_free_operator(
 
     row_count = test.space_partition.node_count() * test.node_dof_count
     col_count = trial.space_partition.node_count() * trial.node_dof_count
-    apply_kernel, tile_size = dispatch_kernel
-    dim = (
-        test.space_restriction.total_node_element_count(),
-        trial.space.topology.MAX_NODES_PER_ELEMENT,
-        tile_size,
+    (apply_kernel, _), (dispatch_kernel, tile_size) = auxiliary_kernels
+    qp_eval_count = quadrature.evaluation_point_count()
+    test_node_count = test.space_partition.node_count()
+
+    # Per-point linear-form values, reused by every matvec (no allocation inside matvec)
+    qp_result = wp.empty(
+        shape=(qp_eval_count, test.TAYLOR_DOF_COUNT, test.value_dof_count),
+        dtype=domain.geometry.scalar_type,
+        device=device,
     )
     # Launch arguments that do not depend on the input vectors; arrays are kept alive by the closure
-    static_inputs = [
+    apply_inputs = [
+        qp_arg,
+        quadrature.element_index_arg_value(device),
+        domain_elt_arg,
+        domain_elt_index_arg,
+        trial.space_partition.partition_arg_value(device),
+        trial.space.basis.basis_arg_value(device),
+        trial.space.topology.topo_arg_value(device),
+        local_result,
+    ]
+    dispatch_inputs = [
         qp_arg,
         domain_elt_arg,
         domain_elt_index_arg,
         test_arg,
         test.space.basis.basis_arg_value(device),
         test.space.topology.topo_arg_value(device),
-        trial.space_partition.partition_arg_value(device),
-        trial.space.basis.basis_arg_value(device),
-        trial.space.topology.topo_arg_value(device),
-        trial.space.topology.MAX_NODES_PER_ELEMENT,
-        local_result,
-        None,
-        None,
-        None,
-        wp.empty((0, test.node_dof_count, trial.node_dof_count), dtype=type_scalar_type(block_type), device=device),
+        qp_result,
     ]
 
     def _as_scalar_view(a: wp.array, length: int, name: str) -> wp.array:
@@ -2237,11 +2252,22 @@ def _make_matrix_free_operator(
         if alpha == 0.0 or is_zero:
             return
 
+        # pass A: trial interpolation and contraction, one thread per quadrature evaluation point
         wp.launch(
             kernel=apply_kernel,
-            dim=dim,
+            dim=qp_eval_count,
+            inputs=[*apply_inputs, xs, accumulate_dtype(alpha), qp_result],
+            device=device,
+        )
+        # pass B: existing linear-form dispatch, accumulating into z (node-centric, no atomics)
+        z_nodes = wp.array(
+            ptr=zs.ptr, shape=(test_node_count, test.node_dof_count), dtype=zs.dtype, device=device
+        )
+        wp.launch(
+            kernel=dispatch_kernel,
+            dim=(test.space_restriction.node_count(), tile_size),
             block_dim=tile_size if tile_size > 1 else None,
-            inputs=[*static_inputs, xs, zs, accumulate_dtype(alpha)],
+            inputs=[*dispatch_inputs, z_nodes],
             device=device,
         )
 
@@ -2507,7 +2533,7 @@ def _launch_integrate_kernel(
         return _make_matrix_free_operator(
             integrand=integrand,
             kernel=kernel,
-            dispatch_kernel=auxiliary_kernels[0],
+            auxiliary_kernels=auxiliary_kernels,
             field_arg_values=field_arg_values,
             value_struct_values=value_struct_values,
             domain=domain,
@@ -2770,9 +2796,6 @@ def _launch_integrate_kernel(
                     triplet_cols,
                     triplet_map._triplet_blocks if fused_mapped_atomic else None,
                     triplet_values,
-                    _empty_scalar_array(output_dtype, device),
-                    _empty_scalar_array(output_dtype, device),
-                    accumulate_dtype(0.0),
                 ],
                 device=device,
             )
