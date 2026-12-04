@@ -959,7 +959,7 @@ def make_bilinear_apply_kernel(
 
     local_scalar_type = domain.geometry.scalar_type
     trial_taylor_t = cache.cached_mat_type(
-        shape=(trial.value_dof_count, trial.TAYLOR_DOF_COUNT), dtype=accumulate_dtype
+        shape=(trial.value_dof_count, trial.TAYLOR_DOF_COUNT), dtype=local_scalar_type
     )
 
     @cache.dynamic_kernel(
@@ -1024,36 +1024,36 @@ def make_bilinear_apply_kernel(
                 )
 
             for trial_node_dof in range(TRIAL_NODE_DOF_COUNT):
-                x_val = alpha * accumulate_dtype(x[node_index * TRIAL_NODE_DOF_COUNT + trial_node_dof])
+                x_val = local_scalar_type(alpha) * local_scalar_type(x[node_index * TRIAL_NODE_DOF_COUNT + trial_node_dof])
                 for val_dof in range(TRIAL_NODE_DOF_DIM):
                     trial_dof = trial_node_dof * TRIAL_NODE_DOF_DIM + val_dof
                     if wp.static(0 != TRIAL_INNER_COUNT):
-                        u[trial_dof, TRIAL_INNER_BEGIN] += accumulate_dtype(basis_coefficient(w_inner, val_dof)) * x_val
+                        u[trial_dof, TRIAL_INNER_BEGIN] += local_scalar_type(basis_coefficient(w_inner, val_dof)) * x_val
                     if wp.static(0 != TRIAL_OUTER_COUNT):
-                        u[trial_dof, TRIAL_OUTER_BEGIN] += accumulate_dtype(basis_coefficient(w_outer, val_dof)) * x_val
+                        u[trial_dof, TRIAL_OUTER_BEGIN] += local_scalar_type(basis_coefficient(w_outer, val_dof)) * x_val
                     if wp.static(0 != TRIAL_INNER_GRAD_COUNT):
                         for grad_dof in range(TRIAL_INNER_GRAD_COUNT):
                             u[trial_dof, TRIAL_INNER_GRAD_BEGIN + grad_dof] += (
-                                accumulate_dtype(basis_coefficient(w_grad_inner, val_dof, grad_dof)) * x_val
+                                local_scalar_type(basis_coefficient(w_grad_inner, val_dof, grad_dof)) * x_val
                             )
                     if wp.static(0 != TRIAL_OUTER_GRAD_COUNT):
                         for grad_dof in range(TRIAL_OUTER_GRAD_COUNT):
                             u[trial_dof, TRIAL_OUTER_GRAD_BEGIN + grad_dof] += (
-                                accumulate_dtype(basis_coefficient(w_grad_outer, val_dof, grad_dof)) * x_val
+                                local_scalar_type(basis_coefficient(w_grad_outer, val_dof, grad_dof)) * x_val
                             )
 
         # contract with the stored form values: independent of the element node count
         for test_dof in range(TEST_VALUE_DOF_COUNT):
             for test_taylor_dof in range(TEST_TAYLOR_DOF_COUNT):
-                val = accumulate_dtype(0.0)
+                val = local_scalar_type(0.0)
                 for trial_dof in range(TRIAL_VALUE_DOF_COUNT):
                     for trial_taylor_dof in range(TRIAL_TAYLOR_DOF_COUNT):
                         taylor_dof = test_taylor_dof * TRIAL_TAYLOR_DOF_COUNT + trial_taylor_dof
                         val += (
-                            accumulate_dtype(local_result[test_dof, trial_dof, qp_eval_index, taylor_dof])
+                            local_result[test_dof, trial_dof, qp_eval_index, taylor_dof]
                             * u[trial_dof, trial_taylor_dof]
                         )
-                qp_result[qp_eval_index, test_taylor_dof, test_dof] = local_scalar_type(val)
+                qp_result[qp_eval_index, test_taylor_dof, test_dof] = val
 
     return apply_bilinear_kernel_fn
 

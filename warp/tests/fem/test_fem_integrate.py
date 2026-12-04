@@ -1346,20 +1346,32 @@ def test_matrix_free_assembly(test, device):
         vector_q2 = fem.make_polynomial_space(geo2, degree=2, dtype=wp.vec2)
         scalar_q1 = fem.make_polynomial_space(geo2, degree=1)
         scalar_p2 = fem.make_polynomial_space(geo2, degree=2)
+        # anisotropic cells exercise the per-axis gradient scales of the tensor-product path
+        geo3_aniso = fem.Grid3D(res=wp.vec3i(3, 2, 4), bounds_hi=wp.vec3(2.0, 0.5, 1.0))
+        scalar_q1_aniso = fem.make_polynomial_space(geo3_aniso, degree=1)
 
         cases = (
-            # (integrand, fields, values, symmetric positive definite)
+            # (integrand, fields, values, symmetric positive definite, expected application path)
             (
                 matrix_free_diffusion_form,
                 {"u": fem.make_trial(scalar_q2), "v": fem.make_test(scalar_q2)},
                 {"nu": 0.5},
                 True,
+                "tensor_product",
+            ),
+            (
+                matrix_free_diffusion_form,
+                {"u": fem.make_trial(scalar_q1_aniso), "v": fem.make_test(scalar_q1_aniso)},
+                {"nu": 0.25},
+                True,
+                "tensor_product",
             ),
             (
                 matrix_free_vector_form,
                 {"u": fem.make_trial(vector_q2), "v": fem.make_test(vector_q2)},
                 {},
                 True,
+                "generic",
             ),
             # rectangular operator, mixed test and trial spaces
             (
@@ -1367,13 +1379,15 @@ def test_matrix_free_assembly(test, device):
                 {"u": fem.make_trial(scalar_p2), "v": fem.make_test(scalar_q1)},
                 {"nu": 1.0},
                 False,
+                "generic",
             ),
         )
 
-        for form, fields, values, spd in cases:
+        for form, fields, values, spd, path in cases:
             matrix = fem.integrate(form, fields=fields, values=values, assembly="dispatch", output_dtype=float)
             operator = fem.integrate(form, fields=fields, values=values, assembly="matrix_free", output_dtype=float)
             test.assertIsInstance(operator, LinearOperator)
+            test.assertEqual(operator._fem_matrix_free_path, path)
             test.assertEqual(operator.shape, matrix.shape)
             # BsrMatrix block types are cached per shape, so compare structurally rather than by identity
             test.assertTrue(wp.types.types_equal(operator.dtype, matrix.dtype))

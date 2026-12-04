@@ -37,6 +37,7 @@ from warp._src.fem.field.virtual import (
     make_linear_dispatch_kernel,
 )
 from warp._src.fem.linalg import array_axpy, basis_coefficient
+from warp._src.fem.matrix_free import make_tensor_apply_kernel, tensor_product_tables
 from warp._src.fem.operator import (
     Integrand,
     Operator,
@@ -2222,6 +2223,19 @@ def _make_matrix_free_operator(
         qp_result,
     ]
 
+    # Sum-factorized fast path for tensor-product cells; declined (None) unless verified against the space's basis
+    tensor_tables = None if is_zero else tensor_product_tables(test, trial, quadrature, domain, device)
+    if tensor_tables is not None:
+        tensor_kernel = make_tensor_apply_kernel(tensor_tables, test, trial, quadrature, domain, accumulate_dtype)
+        tensor_inputs = [
+            qp_arg,
+            domain_elt_arg,
+            domain_elt_index_arg,
+            trial.space_partition.partition_arg_value(device),
+            trial.space.topology.topo_arg_value(device),
+            local_result,
+        ]
+
     def _as_scalar_view(a: wp.array, length: int, name: str) -> wp.array:
         scalar_type = type_scalar_type(a.dtype)
         if a.device != device:
@@ -2252,6 +2266,15 @@ def _make_matrix_free_operator(
         if alpha == 0.0 or is_zero:
             return
 
+        if tensor_tables is not None:
+            wp.launch(
+                kernel=tensor_kernel,
+                dim=domain.element_count(),
+                inputs=[*tensor_inputs, xs, accumulate_dtype(alpha), zs],
+                device=device,
+            )
+            return
+
         # pass A: trial interpolation and contraction, one thread per quadrature evaluation point
         wp.launch(
             kernel=apply_kernel,
@@ -2271,7 +2294,10 @@ def _make_matrix_free_operator(
             device=device,
         )
 
-    return LinearOperator(shape=(row_count, col_count), dtype=block_type, device=device, matvec=matvec)
+    operator = LinearOperator(shape=(row_count, col_count), dtype=block_type, device=device, matvec=matvec)
+    # application strategy, for tests and diagnostics: "tensor_product" or "generic"
+    operator._fem_matrix_free_path = "generic" if tensor_tables is None else "tensor_product"
+    return operator
 
 
 def _launch_integrate_kernel(
