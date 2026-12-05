@@ -2196,33 +2196,7 @@ def _make_matrix_free_operator(
     qp_eval_count = quadrature.evaluation_point_count()
     test_node_count = test.space_partition.node_count()
 
-    # Per-point linear-form values, reused by every matvec (no allocation inside matvec)
-    qp_result = wp.empty(
-        shape=(qp_eval_count, test.TAYLOR_DOF_COUNT, test.value_dof_count),
-        dtype=domain.geometry.scalar_type,
-        device=device,
-    )
-    # Launch arguments that do not depend on the input vectors; arrays are kept alive by the closure
-    apply_inputs = [
-        qp_arg,
-        quadrature.element_index_arg_value(device),
-        domain_elt_arg,
-        domain_elt_index_arg,
-        trial.space_partition.partition_arg_value(device),
-        trial.space.basis.basis_arg_value(device),
-        trial.space.topology.topo_arg_value(device),
-        local_result,
-    ]
-    dispatch_inputs = [
-        qp_arg,
-        domain_elt_arg,
-        domain_elt_index_arg,
-        test_arg,
-        test.space.basis.basis_arg_value(device),
-        test.space.topology.topo_arg_value(device),
-        qp_result,
-    ]
-
+    # Launch arguments that do not depend on the input vectors; arrays are kept alive by the closure.
     # Sum-factorized fast path for tensor-product cells; declined (None) unless verified against the space's basis
     tensor_tables = None if is_zero else tensor_product_tables(test, trial, quadrature, domain, device)
     if tensor_tables is not None:
@@ -2234,6 +2208,32 @@ def _make_matrix_free_operator(
             trial.space_partition.partition_arg_value(device),
             trial.space.topology.topo_arg_value(device),
             local_result,
+        ]
+    else:
+        # Generic path: per-point linear-form values, reused by every matvec (no allocation inside matvec)
+        qp_result = wp.empty(
+            shape=(qp_eval_count, test.TAYLOR_DOF_COUNT, test.value_dof_count),
+            dtype=domain.geometry.scalar_type,
+            device=device,
+        )
+        apply_inputs = [
+            qp_arg,
+            quadrature.element_index_arg_value(device),
+            domain_elt_arg,
+            domain_elt_index_arg,
+            trial.space_partition.partition_arg_value(device),
+            trial.space.basis.basis_arg_value(device),
+            trial.space.topology.topo_arg_value(device),
+            local_result,
+        ]
+        dispatch_inputs = [
+            qp_arg,
+            domain_elt_arg,
+            domain_elt_index_arg,
+            test_arg,
+            test.space.basis.basis_arg_value(device),
+            test.space.topology.topo_arg_value(device),
+            qp_result,
         ]
 
     def _as_scalar_view(a: wp.array, length: int, name: str) -> wp.array:
