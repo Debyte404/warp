@@ -116,6 +116,11 @@ def matrix_free_diffusion_form(s: Sample, domain: Domain, u: Field, v: Field, nu
 
 
 @integrand
+def matrix_free_energy_form(s: Sample, u: Field):
+    return 0.5 * u(s) * u(s)
+
+
+@integrand
 def matrix_free_vector_form(s: Sample, u: Field, v: Field):
     return wp.ddot(D(u, s), D(v, s)) + div(u, s) * div(v, s) + wp.dot(u(s), v(s))
 
@@ -1440,6 +1445,14 @@ def test_matrix_free_assembly(test, device):
                 values={"nu": 1.0},
                 assembly="matrix_free",
                 bsr_options={"construction": "triplets"},
+            )
+        current = scalar_q1.make_field()
+        with test.assertRaisesRegex(NotImplementedError, "energy differentiation"):
+            fem.integrate(
+                matrix_free_energy_form,
+                fields={"u": fem.bind(current, test=fields["v"], trial=fields["u"])},
+                differentiation="jets",
+                assembly="matrix_free",
             )
         operator = fem.integrate(matrix_free_diffusion_form, fields=fields, values={"nu": 1.0}, assembly="matrix_free")
         x = wp.zeros(operator.shape[1] + 1, dtype=float)
