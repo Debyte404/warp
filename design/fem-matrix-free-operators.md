@@ -95,21 +95,29 @@ O(k^2) term predicts. Any design that forms node blocks per matvec has this cost
 
 ## Measured performance (branch, CUDA graph replay)
 
-Laplace, RTX 4060 Laptop, float32 geometry, median of 5 rounds x 200 replays, each operation captured in a
-CUDA graph (how `warp.optim.linear` solvers run it). All results within 3e-7 of `bsr_mv`.
+Laplace on `Grid3D`, RTX 4060 Laptop, float32 geometry, `main` built from source (CUDA 13.4).
+Matvec: each operation captured in a CUDA graph (how `warp.optim.linear` solvers run it), median of
+5 rounds x 200 replays. All three paths measured the same way (`recheck.py`); the block-apply baseline
+from its own commit. Relative error vs a float64 product with the assembled matrix: <= 3.5e-7 everywhere.
 
-| case | dofs | block-apply baseline | two-pass (generic) | tensor-product path | `bsr_mv` | tensor vs `bsr_mv` |
+| case | dofs | `bsr_mv` | block-apply baseline | generic two-pass | tensor-product | tensor vs `bsr_mv` |
 |---|---|---|---|---|---|---|
-| Q1 64^3 | 274,625 | 5.57 ms* | 2.92 ms* | 0.340 ms | 0.280 ms | 0.82x |
-| Q1 96^3 | 912,673 | 17.2 ms* | 6.89 ms* | 1.158 ms | 0.914 ms | 0.79x |
-| Q2 32^3 | 274,625 | 21.3 ms* | 2.90 ms* | 0.088 ms | 0.761 ms | 8.61x |
-| Q2 40^3 | 531,441 | 41.9 ms* | 5.40 ms* | 0.325 ms | 1.452 ms | 4.47x |
+| Q1 64^3 | 274,625 | 0.264 ms | 4.81 ms | 0.909 ms | 0.330 ms | 0.80x |
+| Q1 96^3 | 912,673 | 0.878 ms | 17.01 ms | 2.741 ms | 1.120 ms | 0.78x |
+| Q2 32^3 | 274,625 | 0.726 ms | 21.10 ms | 1.252 ms | 0.084-0.108 ms | 6.7-8.7x |
+| Q2 40^3 | 531,441 | 1.395 ms | 41.75 ms | 2.356 ms | 0.311 ms | 4.5x |
 
-Tensor-product and `bsr_mv` columns: `main` source build (`bench_graph.py`). v1.20 wheel gave the same
-ratios within 1%.
+| case | setup: dispatch -> matrix-free (tensor) | memory: BSR -> matrix-free (tensor) |
+|---|---|---|
+| Q1 64^3 | 38 -> 5.6 ms | 129 -> 72 MiB |
+| Q1 96^3 | 140 -> 18.2 ms | 435 -> 243 MiB |
+| Q2 32^3 | 63 -> 7.1 ms | 183 -> 30 MiB |
+| Q2 40^3 | 129 -> 10.8 ms | 358 -> 59 MiB |
 
-\* measured before the FP32 fix below and with CUDA events around the Python call; upper bounds.
-
+Q2 32^3 varies between runs: its quadrature data (~31 MB) is at the size of the 24 MB L2 cache, so the
+result depends on what else is resident (8.7x alone, 6.7x with the assembled matrix also in memory).
+Q2 40^3 is stable at 4.45-4.48x across runs. The generic path is deterministic (bitwise-repeatable);
+the tensor-product path uses atomic scatter and is not.
 Findings that shaped the code:
 - The stored coefficient tensor is independent of the element node count (9 floats per point for scalar
   Q1 and Q2, 144 for vec3 Q2): it is indexed by value components and Taylor dofs, not nodes.
