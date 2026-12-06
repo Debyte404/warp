@@ -922,6 +922,142 @@ def make_linear_dispatch_kernel(
     return dispatch_linear_kernel_fn
 
 
+def make_bilinear_apply_kernel(
+    test: LocalTestField,
+    trial: LocalTrialField,
+    quadrature: Quadrature,
+    accumulate_dtype: type,
+    kernel_options: dict[str, Any] | None = None,
+):
+    """Make the kernel applying quadrature-point values of a bilinear form to a trial vector.
+
+    For each quadrature evaluation point, interpolates the trial Taylor degrees of freedom (values and
+    gradients) of ``alpha * x`` from the element's trial nodes, contracts them with the stored bilinear
+    form values ``local_result[test_dof, trial_dof, qp, test_taylor * TRIAL_TAYLOR + trial_taylor]``,
+    and writes the result in the linear-form layout ``[qp, test_taylor, test_dof]`` consumed by
+    :func:`make_linear_dispatch_kernel`. Work per point is linear in the number of element nodes.
+    """
+    global_test: TestField = test.global_field
+    domain = global_test.domain
+
+    TRIAL_INNER_COUNT = trial._TAYLOR_DOF_COUNTS[LocalAdjointField.INNER_DOF]
+    TRIAL_OUTER_COUNT = trial._TAYLOR_DOF_COUNTS[LocalAdjointField.OUTER_DOF]
+    TRIAL_INNER_GRAD_COUNT = trial._TAYLOR_DOF_COUNTS[LocalAdjointField.INNER_GRAD_DOF]
+    TRIAL_OUTER_GRAD_COUNT = trial._TAYLOR_DOF_COUNTS[LocalAdjointField.OUTER_GRAD_DOF]
+
+    TRIAL_INNER_BEGIN = trial._TAYLOR_DOF_OFFSETS[LocalAdjointField.INNER_DOF]
+    TRIAL_OUTER_BEGIN = trial._TAYLOR_DOF_OFFSETS[LocalAdjointField.OUTER_DOF]
+    TRIAL_INNER_GRAD_BEGIN = trial._TAYLOR_DOF_OFFSETS[LocalAdjointField.INNER_GRAD_DOF]
+    TRIAL_OUTER_GRAD_BEGIN = trial._TAYLOR_DOF_OFFSETS[LocalAdjointField.OUTER_GRAD_DOF]
+
+    TRIAL_NODE_DOF_DIM = trial.value_dof_count // trial.node_dof_count
+    TRIAL_NODE_DOF_COUNT = trial.node_dof_count
+    TRIAL_VALUE_DOF_COUNT = trial.value_dof_count
+    TEST_VALUE_DOF_COUNT = test.value_dof_count
+    TEST_TAYLOR_DOF_COUNT = test.TAYLOR_DOF_COUNT
+    TRIAL_TAYLOR_DOF_COUNT = trial.TAYLOR_DOF_COUNT
+
+    local_scalar_type = domain.geometry.scalar_type
+    trial_taylor_t = cache.cached_mat_type(
+        shape=(trial.value_dof_count, trial.TAYLOR_DOF_COUNT), dtype=local_scalar_type
+    )
+
+    @cache.dynamic_kernel(
+        (trial.name, test.name, quadrature.name, cache.pod_type_key(accumulate_dtype)),
+        kernel_options=kernel_options,
+    )
+    def apply_bilinear_kernel_fn(
+        qp_arg: quadrature.Arg,
+        qp_element_index_arg: quadrature.ElementIndexArg,
+        domain_arg: domain.ElementArg,
+        domain_index_arg: domain.ElementIndexArg,
+        trial_partition_arg: trial.space_partition.PartitionArg,
+        trial_basis_arg: trial.space.basis.BasisArg,
+        trial_topo_arg: trial.space.topology.TopologyArg,
+        local_result: wp.array4d(dtype=local_scalar_type),
+        x: wp.array(dtype=Any),
+        alpha: accumulate_dtype,
+        qp_result: wp.array3d(dtype=local_scalar_type),
+    ):
+        qp_eval_index = wp.tid()
+
+        for test_taylor_dof in range(TEST_TAYLOR_DOF_COUNT):
+            for test_dof in range(TEST_VALUE_DOF_COUNT):
+                qp_result[qp_eval_index, test_taylor_dof, test_dof] = local_scalar_type(0.0)
+
+        domain_element_index, qp = quadrature.evaluation_point_element_index(qp_element_index_arg, qp_eval_index)
+        if domain_element_index == NULL_ELEMENT_INDEX:
+            return
+        element_index = domain.element_index(domain_index_arg, domain_element_index)
+        if element_index == NULL_ELEMENT_INDEX:
+            return
+
+        coords = quadrature.point_coords(domain_arg, qp_arg, domain_element_index, element_index, qp)
+        qp_index = quadrature.point_index(domain_arg, qp_arg, domain_element_index, element_index, qp)
+
+        # trial Taylor dofs of alpha * x at this point: O(element nodes)
+        u = trial_taylor_t()
+        node_count = trial.space.topology.element_node_count(domain_arg, trial_topo_arg, element_index)
+        for trial_node in range(node_count):
+            node_index = trial.space_partition.partition_node_index(
+                trial_partition_arg,
+                trial.space.topology.element_node_index(domain_arg, trial_topo_arg, element_index, trial_node),
+            )
+            if node_index == NULL_NODE_INDEX:
+                continue
+
+            if wp.static(0 != TRIAL_INNER_COUNT):
+                w_inner = trial.space.basis.element_inner_weight(
+                    domain_arg, trial_topo_arg, trial_basis_arg, element_index, coords, trial_node, qp_index
+                )
+            if wp.static(0 != TRIAL_OUTER_COUNT):
+                w_outer = trial.space.basis.element_outer_weight(
+                    domain_arg, trial_topo_arg, trial_basis_arg, element_index, coords, trial_node, qp_index
+                )
+            if wp.static(0 != TRIAL_INNER_GRAD_COUNT):
+                w_grad_inner = trial.space.basis.element_inner_weight_gradient(
+                    domain_arg, trial_topo_arg, trial_basis_arg, element_index, coords, trial_node, qp_index
+                )
+            if wp.static(0 != TRIAL_OUTER_GRAD_COUNT):
+                w_grad_outer = trial.space.basis.element_outer_weight_gradient(
+                    domain_arg, trial_topo_arg, trial_basis_arg, element_index, coords, trial_node, qp_index
+                )
+
+            for trial_node_dof in range(TRIAL_NODE_DOF_COUNT):
+                x_val = local_scalar_type(alpha) * local_scalar_type(x[node_index * TRIAL_NODE_DOF_COUNT + trial_node_dof])
+                for val_dof in range(TRIAL_NODE_DOF_DIM):
+                    trial_dof = trial_node_dof * TRIAL_NODE_DOF_DIM + val_dof
+                    if wp.static(0 != TRIAL_INNER_COUNT):
+                        u[trial_dof, TRIAL_INNER_BEGIN] += local_scalar_type(basis_coefficient(w_inner, val_dof)) * x_val
+                    if wp.static(0 != TRIAL_OUTER_COUNT):
+                        u[trial_dof, TRIAL_OUTER_BEGIN] += local_scalar_type(basis_coefficient(w_outer, val_dof)) * x_val
+                    if wp.static(0 != TRIAL_INNER_GRAD_COUNT):
+                        for grad_dof in range(TRIAL_INNER_GRAD_COUNT):
+                            u[trial_dof, TRIAL_INNER_GRAD_BEGIN + grad_dof] += (
+                                local_scalar_type(basis_coefficient(w_grad_inner, val_dof, grad_dof)) * x_val
+                            )
+                    if wp.static(0 != TRIAL_OUTER_GRAD_COUNT):
+                        for grad_dof in range(TRIAL_OUTER_GRAD_COUNT):
+                            u[trial_dof, TRIAL_OUTER_GRAD_BEGIN + grad_dof] += (
+                                local_scalar_type(basis_coefficient(w_grad_outer, val_dof, grad_dof)) * x_val
+                            )
+
+        # contract with the stored form values: independent of the element node count
+        for test_dof in range(TEST_VALUE_DOF_COUNT):
+            for test_taylor_dof in range(TEST_TAYLOR_DOF_COUNT):
+                val = local_scalar_type(0.0)
+                for trial_dof in range(TRIAL_VALUE_DOF_COUNT):
+                    for trial_taylor_dof in range(TRIAL_TAYLOR_DOF_COUNT):
+                        taylor_dof = test_taylor_dof * TRIAL_TAYLOR_DOF_COUNT + trial_taylor_dof
+                        val += (
+                            local_result[test_dof, trial_dof, qp_eval_index, taylor_dof]
+                            * u[trial_dof, trial_taylor_dof]
+                        )
+                qp_result[qp_eval_index, test_taylor_dof, test_dof] = val
+
+    return apply_bilinear_kernel_fn
+
+
 def make_bilinear_dispatch_kernel(
     test: LocalTestField,
     trial: LocalTrialField,
